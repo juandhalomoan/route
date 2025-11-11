@@ -1,25 +1,22 @@
 """
 ============================================================================
-UTILITY FUNCTIONS MODULE - FIXED VERSION
-Enhanced URL parsing for all Google Maps formats
+UTILITY FUNCTIONS MODULE - ANDROID FIX
+Enhanced untuk handle URL dari Android Google Maps app
 ============================================================================
 """
 import streamlit as st
 import requests
 import re
-import asyncio
-import aiohttp
 from math import radians, sin, cos, asin, sqrt
 from typing import Tuple, List, Dict, Optional
+from urllib.parse import unquote
 from config import CONFIG
 
 # ============================================================================
 # DISTANCE CALCULATION
 # ============================================================================
 def haversine(point1: Tuple[float, float], point2: Tuple[float, float]) -> float:
-    """
-    Calculate distance between two points using Haversine formula
-    """
+    """Calculate distance between two points using Haversine formula"""
     lat1, lon1 = map(radians, point1)
     lat2, lon2 = map(radians, point2)
     dlat = lat2 - lat1
@@ -28,24 +25,142 @@ def haversine(point1: Tuple[float, float], point2: Tuple[float, float]) -> float
     return 2 * CONFIG.EARTH_RADIUS * asin(sqrt(a))
 
 # ============================================================================
-# COORDINATE EXTRACTION (CACHED) - FIXED VERSION
+# COORDINATE EXTRACTION - ANDROID COMPATIBLE
 # ============================================================================
 @st.cache_data(ttl=CONFIG.CACHE_TTL, show_spinner=False)
 def extract_coordinates(url: str) -> Tuple[Optional[float], Optional[float]]:
     """
-    Extract lat/lon from Google Maps URL with enhanced pattern matching
-    Supports multiple formats:
-    - Desktop: @lat,lng
-    - Mobile: !3dlat!4dlng
-    - Place: /place/Name/@lat,lng
-    - Query: ?q=lat,lng
-    - Data: !2dlat!3dlng or !1dlat!2dlng
+    Extract lat/lon from Google Maps URL
+    
+    PROBLEM: Android app menghasilkan URL yang berbeda dari browser
+    
+    SOLUTION: Multiple redirect following dengan berbagai pattern
     """
     if not url or not url.strip():
         return None, None
     
     try:
-        # Follow redirects to get final URL
+        # STEP 1: Follow ALL redirects dengan session
+        session = requests.Session()
+        session.max_redirects = 10
+        
+        response = session.get(
+            url, 
+            allow_redirects=True,
+            timeout=CONFIG.REQUEST_TIMEOUT * 2,  # Increase timeout
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.120 Mobile Safari/537.36'
+            }
+        )
+        
+        final_url = response.url
+        page_content = response.text
+        
+        # Debug info
+        with st.expander("🔍 Debug Info", expanded=False):
+            st.code(f"Original URL: {url[:100]}")
+            st.code(f"Final URL: {final_url[:200]}")
+            st.code(f"Status Code: {response.status_code}")
+        
+        # STEP 2: Try ALL patterns pada URL final
+        patterns = [
+            # Desktop standard
+            (r'@(-?\d+\.?\d*),(-?\d+\.?\d*),', 'Desktop @lat,lng'),
+            (r'@(-?\d+\.?\d*),(-?\d+\.?\d*)/', 'Desktop @lat,lng/'),
+            
+            # Android !3d!4d (latitude first!)
+            (r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)', 'Android !3d!4d'),
+            
+            # Android !2d!3d (longitude first! - REVERSED)
+            (r'!2d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)', 'Android !2d!4d (lng,lat)'),
+            
+            # Query params
+            (r'[?&]q=(-?\d+\.?\d*),(-?\d+\.?\d*)', 'Query q='),
+            (r'[?&]ll=(-?\d+\.?\d*),(-?\d+\.?\d*)', 'Query ll='),
+            (r'center=(-?\d+\.?\d*)[,+](-?\d+\.?\d*)', 'Center param'),
+            
+            # Place with coords
+            (r'/place/[^/@]*/@(-?\d+\.?\d*),(-?\d+\.?\d*)', 'Place with @'),
+            
+            # Data params (reversed order)
+            (r'!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)', '!1d!2d (lng,lat)'),
+        ]
+        
+        for pattern, name in patterns:
+            match = re.search(pattern, final_url)
+            if match:
+                # Parse coordinates
+                num1 = float(match.group(1))
+                num2 = float(match.group(2))
+                
+                # IMPORTANT: Some patterns have lng,lat (reversed)
+                if 'lng,lat' in name or '!2d' in name or '!1d' in name:
+                    lng, lat = num1, num2
+                else:
+                    lat, lng = num1, num2
+                
+                # Validate
+                if -90 <= lat <= 90 and -180 <= lng <= 180:
+                    st.success(f"✅ Pattern: {name} → {lat:.6f}, {lng:.6f}")
+                    return lat, lng
+                else:
+                    st.warning(f"⚠️ Pattern {name} found but coords invalid: {lat}, {lng}")
+        
+        # STEP 3: Parse dari HTML content (fallback)
+        st.info("🔎 Trying to parse from HTML content...")
+        lat, lng = extract_from_page_content(page_content)
+        if lat and lng:
+            st.success(f"✅ From HTML: {lat:.6f}, {lng:.6f}")
+            return lat, lng
+        
+        # FAILED
+        st.error("❌ Tidak dapat menemukan koordinat")
+        st.warning("💡 Coba: Buka URL di browser → Copy URL dari address bar")
+        return None, None
+        
+    except requests.Timeout:
+        st.error(f"⏱️ Timeout - URL terlalu lama merespons")
+        return None, None
+    except requests.RequestException as e:
+        st.error(f"🌐 Network error: {str(e)}")
+        return None, None
+    except Exception as e:
+        st.error(f"❌ Error: {str(e)}")
+        return None, None
+
+def extract_from_page_content(html: str) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Extract coordinates dari page content sebagai fallback
+    Android app URLs sering punya coords di dalam HTML/JS
+    """
+    try:
+        # Pattern 1: JSON format in scripts
+        patterns = [
+            r'"center":\{"lat":(-?\d+\.?\d*),"lng":(-?\d+\.?\d*)\}',
+            r'"lat":(-?\d+\.?\d*),"lng":(-?\d+\.?\d*)',
+            r'"latitude":(-?\d+\.?\d*),"longitude":(-?\d+\.?\d*)',
+            r'\[(-?\d+\.?\d*),(-?\d+\.?\d*)\]',
+            r'center:\s*\{lat:\s*(-?\d+\.?\d*),\s*lng:\s*(-?\d+\.?\d*)\}',
+        ]
+        
+        for pattern in patterns:
+            matches = re.findall(pattern, html)
+            if matches:
+                for match in matches:
+                    lat = float(match[0])
+                    lng = float(match[1])
+                    
+                    if -90 <= lat <= 90 and -180 <= lng <= 180:
+                        return lat, lng
+        
+        return None, None
+    except:
+        return None, None
+
+@st.cache_data(ttl=CONFIG.CACHE_TTL, show_spinner=False)
+def extract_address(url: str) -> str:
+    """Extract address from Google Maps URL"""
+    try:
         response = requests.get(
             url, 
             allow_redirects=True, 
@@ -54,173 +169,84 @@ def extract_coordinates(url: str) -> Tuple[Optional[float], Optional[float]]:
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             }
         )
-        final_url = response.url
         
-        # Debug: tampilkan URL final
-        st.info(f"🔍 URL Final: {final_url[:100]}...")
-        
-        # Extended pattern list - ordered by reliability
-        patterns = [
-            # Pattern 1: Standard @lat,lng (paling umum di desktop)
-            r'@(-?\d+\.?\d*),(-?\d+\.?\d*)',
-            
-            # Pattern 2: !3d!4d format (Android app)
-            r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)',
-            
-            # Pattern 3: Query parameter q=lat,lng
-            r'[?&]q=(-?\d+\.?\d*),(-?\d+\.?\d*)',
-            
-            # Pattern 4: /place/ format dengan koordinat
-            r'/place/[^/]+/@(-?\d+\.?\d*),(-?\d+\.?\d*)',
-            
-            # Pattern 5: Data format !2d!3d
-            r'!2d(-?\d+\.?\d*)!3d(-?\d+\.?\d*)',
-            
-            # Pattern 6: Alternative data format !1d!2d
-            r'!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)',
-            
-            # Pattern 7: Center parameter
-            r'center=(-?\d+\.?\d*),(-?\d+\.?\d*)',
-            
-            # Pattern 8: ll parameter (latitude longitude)
-            r'[?&]ll=(-?\d+\.?\d*),(-?\d+\.?\d*)',
-        ]
-        
-        for i, pattern in enumerate(patterns, 1):
-            match = re.search(pattern, final_url)
-            if match:
-                lat = float(match.group(1))
-                lng = float(match.group(2))
-                
-                # Validate coordinates are in valid range
-                if -90 <= lat <= 90 and -180 <= lng <= 180:
-                    st.success(f"✅ Pattern #{i} berhasil: {lat:.6f}, {lng:.6f}")
-                    return lat, lng
-                else:
-                    st.warning(f"⚠️ Pattern #{i} dapat koordinat tapi di luar range")
-                    continue
-        
-        # If all patterns fail, try to parse from page content
-        st.warning("⚠️ Tidak ditemukan koordinat di URL, mencoba parse HTML...")
-        lat, lng = extract_from_html(response.text)
-        if lat and lng:
-            st.success(f"✅ Berhasil dari HTML: {lat:.6f}, {lng:.6f}")
-            return lat, lng
-            
-        st.error("❌ Tidak dapat menemukan koordinat dari URL ini")
-        return None, None
-        
-    except requests.Timeout:
-        st.warning(f"⏱️ Timeout untuk URL: {url[:50]}...")
-        return None, None
-    except Exception as e:
-        st.error(f"❌ Error: {str(e)}")
-        return None, None
-
-def extract_from_html(html_content: str) -> Tuple[Optional[float], Optional[float]]:
-    """
-    Extract coordinates from HTML page content as fallback
-    """
-    try:
-        # Look for coordinates in meta tags or script tags
-        patterns = [
-            r'"lat":(-?\d+\.?\d*),"lng":(-?\d+\.?\d*)',
-            r'"latitude":(-?\d+\.?\d*),"longitude":(-?\d+\.?\d*)',
-            r'center:\s*\{lat:(-?\d+\.?\d*),lng:(-?\d+\.?\d*)\}',
-        ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, html_content)
-            if match:
-                lat = float(match.group(1))
-                lng = float(match.group(2))
-                if -90 <= lat <= 90 and -180 <= lng <= 180:
-                    return lat, lng
-        
-        return None, None
-    except:
-        return None, None
-
-@st.cache_data(ttl=CONFIG.CACHE_TTL, show_spinner=False)
-def extract_address(url: str) -> str:
-    """Extract address from Google Maps URL with caching"""
-    try:
-        response = requests.get(
-            url, 
-            allow_redirects=True, 
-            timeout=CONFIG.REQUEST_TIMEOUT
-        )
-        
-        # Try to get from title
-        title_match = re.search(r'<title>(.*?)</title>', response.text)
+        # Try from title
+        title_match = re.search(r'<title>(.*?)</title>', response.text, re.IGNORECASE)
         if title_match:
-            address = title_match.group(1).replace(" - Google Maps", "").strip()
-            # Clean up the address
-            if "@" not in address and "Google" not in address:
-                return address[:100]  # Limit to 100 chars
+            title = title_match.group(1)
+            # Clean up
+            title = title.replace(' - Google Maps', '')
+            title = title.replace(' - Google Haritalar', '')  # Turkish
+            title = title.replace(' - Карты Google', '')  # Russian
+            title = re.sub(r'\s+-\s+Google.*$', '', title)  # Any Google suffix
+            
+            if title and len(title) > 3 and '@' not in title:
+                return title.strip()[:100]
         
-        # Try to get from URL path
-        place_match = re.search(r'/place/([^/@]+)', response.url)
+        # Try from URL path
+        place_match = re.search(r'/place/([^/@?]+)', response.url)
         if place_match:
-            place_name = place_match.group(1).replace('+', ' ')
+            place_name = unquote(place_match.group(1))
+            place_name = place_name.replace('+', ' ')
             return place_name[:100]
-            
+        
         return "Lokasi dari Maps"
     except:
         return "Lokasi dari Maps"
 
 # ============================================================================
-# ASYNC BATCH PROCESSING
+# URL VALIDATOR
 # ============================================================================
-async def fetch_single_coordinate(session: aiohttp.ClientSession, url: str) -> Tuple[Optional[float], Optional[float]]:
-    """Async fetch single coordinate"""
-    try:
-        async with session.get(url, timeout=CONFIG.REQUEST_TIMEOUT, allow_redirects=True) as response:
-            final_url = str(response.url)
-            
-            patterns = [
-                r'@(-?\d+\.?\d*),(-?\d+\.?\d*)',
-                r'!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)',
-                r'[?&]q=(-?\d+\.?\d*),(-?\d+\.?\d*)',
-                r'!2d(-?\d+\.?\d*)!3d(-?\d+\.?\d*)',
-            ]
-            
-            for pattern in patterns:
-                match = re.search(pattern, final_url)
-                if match:
-                    lat = float(match.group(1))
-                    lng = float(match.group(2))
-                    if -90 <= lat <= 90 and -180 <= lng <= 180:
-                        return lat, lng
-            return None, None
-    except:
-        return None, None
+def validate_google_maps_url(url: str) -> Tuple[bool, str]:
+    """Validate if URL is from Google Maps"""
+    if not url or not url.strip():
+        return False, "URL kosong"
+    
+    valid_patterns = [
+        'maps.google.com',
+        'www.google.com/maps',
+        'goo.gl/maps',
+        'maps.app.goo.gl',
+        'google.com/maps',
+        'maps.app.goo',
+    ]
+    
+    url_lower = url.lower()
+    if any(pattern in url_lower for pattern in valid_patterns):
+        return True, "URL Google Maps valid"
+    
+    return False, "Bukan URL Google Maps"
 
-async def extract_coordinates_batch(urls: List[str]) -> List[Tuple[Optional[float], Optional[float]]]:
+# ============================================================================
+# BATCH URL TESTING (untuk debugging)
+# ============================================================================
+def test_multiple_urls(urls: List[str]) -> List[Dict]:
     """
-    Extract coordinates from multiple URLs in parallel
-    Much faster than sequential processing
+    Test multiple URLs and return results
+    Useful untuk debugging
     """
-    async with aiohttp.ClientSession() as session:
-        tasks = [fetch_single_coordinate(session, url) for url in urls]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = []
+    
+    for i, url in enumerate(urls, 1):
+        st.write(f"### Testing URL #{i}")
+        lat, lng = extract_coordinates(url)
         
-        # Handle exceptions
-        processed_results = []
-        for result in results:
-            if isinstance(result, Exception):
-                processed_results.append((None, None))
-            else:
-                processed_results.append(result)
+        results.append({
+            'url': url,
+            'success': lat is not None,
+            'coordinates': (lat, lng) if lat else None
+        })
         
-        return processed_results
+        st.markdown("---")
+    
+    return results
 
 # ============================================================================
 # METRICS CALCULATION
 # ============================================================================
 @st.cache_data(show_spinner=False)
 def calculate_metrics(distance: float) -> Dict:
-    """Calculate trip metrics with caching"""
+    """Calculate trip metrics"""
     return {
         'distance': round(distance, 2),
         'duration': int((distance / CONFIG.SPEED_KMH) * 60),
@@ -243,35 +269,10 @@ def gmaps_location_url(lat: float, lon: float) -> str:
     return f"https://www.google.com/maps?q={lat},{lon}"
 
 # ============================================================================
-# URL VALIDATOR
-# ============================================================================
-def validate_google_maps_url(url: str) -> Tuple[bool, str]:
-    """
-    Validate if URL is a valid Google Maps URL
-    Returns (is_valid, message)
-    """
-    if not url or not url.strip():
-        return False, "URL kosong"
-    
-    valid_domains = [
-        'maps.google.com',
-        'www.google.com/maps',
-        'goo.gl/maps',
-        'maps.app.goo.gl',
-        'google.com/maps'
-    ]
-    
-    url_lower = url.lower()
-    if any(domain in url_lower for domain in valid_domains):
-        return True, "URL valid"
-    else:
-        return False, "Bukan URL Google Maps yang valid"
-
-# ============================================================================
-# DATA EXPORT UTILITIES
+# EXPORT UTILITIES
 # ============================================================================
 def generate_whatsapp_text(trips: List[Dict], totals: Dict, timestamp: str) -> str:
-    """Generate formatted WhatsApp message"""
+    """Generate WhatsApp message"""
     lines = [
         "🚚 *RUTE DELIVERY OPTIMAL*",
         f"📅 {timestamp}",
@@ -304,7 +305,7 @@ def generate_whatsapp_text(trips: List[Dict], totals: Dict, timestamp: str) -> s
     return "\n".join(lines)
 
 def prepare_export_dataframe(trips: List[Dict]):
-    """Prepare data for CSV/Excel export"""
+    """Prepare data for export"""
     export_data = []
     for trip in trips:
         export_data.append({
